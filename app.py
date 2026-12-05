@@ -1,5 +1,5 @@
 import os, secrets, hmac, hashlib, base64, json, time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 import psycopg2, psycopg2.extras
 from flask import Flask, request, jsonify, session, redirect, render_template_string
@@ -11,6 +11,9 @@ ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 DSN = os.environ["DATABASE_URL"].replace("postgres://", "postgresql://", 1)
 
 _esquema_listo = False
+
+def ahora():
+    return datetime.now(timezone.utc)
 
 def db():
     return psycopg2.connect(DSN, cursor_factory=psycopg2.extras.RealDictCursor)
@@ -54,15 +57,15 @@ def resolver(clave, hwid):
             return {"estado": "invalida", "mensaje": "Licencia inexistente."}, 404
         if not lic["activa"]:
             return {"estado": "revocada", "mensaje": "Licencia revocada."}, 403
-        if lic["expira"] < datetime.utcnow():
+        if lic["expira"] < ahora():
             return {"estado": "expirada", "mensaje": "Licencia expirada."}, 403
         if lic["hwid"] and lic["hwid"] != hwid:
             return {"estado": "hwid", "mensaje": "Licencia atada a otro equipo."}, 409
         if not lic["hwid"]:
             cur.execute("UPDATE licencias SET hwid=%s, activada=%s WHERE id=%s",
-                        (hwid, datetime.utcnow(), lic["id"]))
+                        (hwid, ahora(), lic["id"]))
             c.commit()
-        dias = (lic["expira"] - datetime.utcnow()).days
+        dias = (lic["expira"] - ahora()).days
         token = firmar({"clave": clave, "hwid": hwid, "exp": int(time.time()) + 43200})
         return {"estado": "activa", "token": token, "expira": lic["expira"].isoformat(),
                 "dias": dias, "plan": lic["plan"], "mensaje": f"Licencia activa · {dias} días."}, 200
@@ -122,7 +125,7 @@ def admin():
         <table><tr><th>Clave</th><th>Plan</th><th>HWID</th><th>Expira</th><th>Estado</th><th></th></tr>"""
     for f in filas:
         estado = ("<span class='mal'>REVOCADA</span>" if not f["activa"]
-                  else "<span class='mal'>EXPIRADA</span>" if f["expira"] < datetime.utcnow()
+                  else "<span class='mal'>EXPIRADA</span>" if f["expira"] < ahora()
                   else "<span class='ok'>ACTIVA</span>")
         cuerpo += f"""<tr><td><code>{f['clave']}</code></td><td>{f['plan'] or '-'}</td>
         <td>{(f['hwid'] or '')[:16]}</td><td>{f['expira']:%Y-%m-%d}</td><td>{estado}</td><td>
@@ -138,7 +141,7 @@ def admin():
 def admin_crear():
     dias = int(request.form.get("dias", 30))
     cantidad = min(int(request.form.get("cantidad", 1)), 50)
-    expira = datetime.utcnow() + timedelta(days=dias) if dias else datetime(2099, 1, 1)
+    expira = ahora() + timedelta(days=dias) if dias else datetime(2099, 1, 1, tzinfo=timezone.utc)
     with db() as c, c.cursor() as cur:
         for _ in range(cantidad):
             cur.execute("INSERT INTO licencias (clave, plan, expira) VALUES (%s,%s,%s)",
