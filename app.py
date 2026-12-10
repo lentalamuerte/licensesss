@@ -1,22 +1,64 @@
 import os, secrets, hmac, hashlib, base64, json, time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from urllib.parse import urlparse
 import psycopg2, psycopg2.extras
 from flask import Flask, request, jsonify, session, redirect, render_template_string
+from markupsafe import escape
 
 app = Flask(__name__)
 app.secret_key = os.environ["SECRET_KEY"]
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=True,
+)
 FIRMA_SECRET = os.environ["FIRMA_SECRET"]
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
-DSN = os.environ["DATABASE_URL"].replace("postgres://", "postgresql://", 1)
+
+def _preparar_dsn(url: str) -> str:
+    url = url.replace("postgres://", "postgresql://", 1)
+    host = urlparse(url).hostname or ""
+    interno = host.startswith("dpg-") or host in ("localhost", "127.0.0.1")
+    if not interno and "sslmode=" not in url:
+        url += ("&" if "?" in url else "?") + "sslmode=require"
+    return url
+
+DSN = _preparar_dsn(os.environ["DATABASE_URL"])
 
 _esquema_listo = False
+_LIMITE = {}
 
 def ahora():
     return datetime.now(timezone.utc)
 
+@contextmanager
 def db():
-    return psycopg2.connect(DSN, cursor_factory=psycopg2.extras.RealDictCursor)
+    conn = psycopg2.connect(DSN, cursor_factory=psycopg2.extras.RealDictCursor, connect_timeout=10)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+def limitar(ip, maximo=60, ventana=60):
+    t = time.time()
+    cubo = _LIMITE.get(ip)
+    if len(_LIMITE) > 5000:
+        _LIMITE.clear()
+    if not cubo or t - cubo[0] > ventana:
+        _LIMITE[ip] = [t, 1]
+        return True
+    cubo[1] += 1
+    return cubo[1] <= maximo
+
+def ip_cliente():
+    cabecera = request.headers.get("X-Forwarded-For", "")
+    return cabecera.split(",")[0].strip() or (request.remote_addr or "?")
 
 @app.before_request
 def preparar_esquema():
@@ -28,7 +70,6 @@ def preparar_esquema():
             id SERIAL PRIMARY KEY, clave TEXT UNIQUE NOT NULL, plan TEXT, hwid TEXT,
             activa BOOLEAN DEFAULT TRUE, creada TIMESTAMPTZ DEFAULT NOW(),
             activada TIMESTAMPTZ, expira TIMESTAMPTZ NOT NULL)""")
-        c.commit()
     _esquema_listo = True
 
 def firmar(payload: dict) -> str:
@@ -64,7 +105,6 @@ def resolver(clave, hwid):
         if not lic["hwid"]:
             cur.execute("UPDATE licencias SET hwid=%s, activada=%s WHERE id=%s",
                         (hwid, ahora(), lic["id"]))
-            c.commit()
         dias = (lic["expira"] - ahora()).days
         token = firmar({"clave": clave, "hwid": hwid, "exp": int(time.time()) + 43200})
         return {"estado": "activa", "token": token, "expira": lic["expira"].isoformat(),
@@ -77,11 +117,16 @@ def health():
 @app.post("/api/v1/validar")
 @app.post("/api/v1/activar")
 def validar():
+    if not limitar(ip_cliente()):
+        return jsonify(estado="red", mensaje="Demasiadas peticiones."), 429
     d = request.get_json(silent=True) or {}
     clave, hwid = (d.get("clave") or "").strip().upper(), (d.get("hwid") or "").strip()
     if not clave or not hwid:
         return jsonify(estado="invalida", mensaje="Faltan datos."), 400
-    cuerpo, codigo = resolver(clave, hwid)
+    try:
+        cuerpo, codigo = resolver(clave, hwid)
+    except psycopg2.Error:
+        return jsonify(estado="red", mensaje="Servicio no disponible."), 503
     return jsonify(cuerpo), codigo
 
 @app.post("/api/v1/heartbeat")
@@ -100,7 +145,8 @@ button{background:#1d1d1d;border:1px solid #333;padding:6px 10px;border-radius:4
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     if request.method == "POST":
-        if request.form.get("password") == ADMIN_PASSWORD:
+        recibida = (request.form.get("password") or "").encode()
+        if hmac.compare_digest(recibida, ADMIN_PASSWORD.encode()):
             session["admin"] = True
             return redirect("/admin")
         return render_template_string(PLANTILLA, cuerpo="<p class='mal'>Contraseña incorrecta.</p>")
@@ -127,7 +173,7 @@ def admin():
         estado = ("<span class='mal'>REVOCADA</span>" if not f["activa"]
                   else "<span class='mal'>EXPIRADA</span>" if f["expira"] < ahora()
                   else "<span class='ok'>ACTIVA</span>")
-        cuerpo += f"""<tr><td><code>{f['clave']}</code></td><td>{f['plan'] or '-'}</td>
+        cuerpo += f"""<tr><td><code>{escape(f['clave'])}</code></td><td>{escape(f['plan'] or '-')}</td>
         <td>{(f['hwid'] or '')[:16]}</td><td>{f['expira']:%Y-%m-%d}</td><td>{estado}</td><td>
         <form method="post" action="/admin/accion" style="display:inline">
         <input type="hidden" name="id" value="{f['id']}">
@@ -139,14 +185,17 @@ def admin():
 @app.post("/admin/crear")
 @login_requerido
 def admin_crear():
-    dias = int(request.form.get("dias", 30))
-    cantidad = min(int(request.form.get("cantidad", 1)), 50)
+    try:
+        dias = max(int(request.form.get("dias", 30)), 0)
+        cantidad = min(max(int(request.form.get("cantidad", 1)), 1), 50)
+    except ValueError:
+        dias, cantidad = 30, 1
     expira = ahora() + timedelta(days=dias) if dias else datetime(2099, 1, 1, tzinfo=timezone.utc)
+    plan = (request.form.get("plan") or "").strip()[:60] or None
     with db() as c, c.cursor() as cur:
         for _ in range(cantidad):
             cur.execute("INSERT INTO licencias (clave, plan, expira) VALUES (%s,%s,%s)",
-                        (nueva_clave(), request.form.get("plan"), expira))
-        c.commit()
+                        (nueva_clave(), plan, expira))
     return redirect("/admin")
 
 @app.post("/admin/accion")
@@ -157,7 +206,7 @@ def admin_accion():
            "extender": "UPDATE licencias SET expira=expira+interval '30 days' WHERE id=%s",
            "revocar": "UPDATE licencias SET activa=FALSE WHERE id=%s"}[op]
     with db() as c, c.cursor() as cur:
-        cur.execute(sql, (lid,)); c.commit()
+        cur.execute(sql, (lid,))
     return redirect("/admin")
 
 @app.get("/")
